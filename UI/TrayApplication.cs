@@ -176,17 +176,9 @@ internal sealed class TrayApplication : IDisposable
 
     private void OnCapsLockPressed()
     {
-        Task.Run(() =>
-        {
-            try
-            {
-                var thread = new Thread(() => _engine.OnCapsLockPressed());
-                thread.SetApartmentState(ApartmentState.STA);
-                thread.Start();
-                thread.Join(3000);
-            }
-            catch { }
-        });
+        // Run off the hook thread so the low-level hook returns immediately.
+        // CoreEngine ignores presses while a conversion is already running.
+        Task.Run(() => _engine.OnCapsLockPressed());
     }
 
     public void Dispose()

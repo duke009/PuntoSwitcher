@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using PuntoSwitcher.Native;
 
@@ -9,6 +10,7 @@ internal sealed class CoreEngine
     private readonly ClipboardManager _clipboard = new();
     private Dictionary<char, char> _mapForward = new();
     private Dictionary<char, char> _mapReverse = new();
+    private int _busy;
 
     public CoreEngine(LayoutSwitcher layoutSwitcher)
     {
@@ -27,6 +29,27 @@ internal sealed class CoreEngine
 
     public void OnCapsLockPressed()
     {
+        // Only one conversion at a time. Key auto-repeat and fast double
+        // presses used to spawn overlapping runs that fought over the
+        // clipboard and injected duplicate text.
+        if (Interlocked.Exchange(ref _busy, 1) != 0)
+        {
+            Logger.Log("engine busy — press ignored");
+            return;
+        }
+
+        try
+        {
+            ProcessCapsLock();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _busy, 0);
+        }
+    }
+
+    private void ProcessCapsLock()
+    {
         Logger.Log("=== OnCapsLockPressed ===");
 
         if (!_layoutSwitcher.IsConfiguredLayout())
@@ -35,12 +58,26 @@ internal sealed class CoreEngine
             return;
         }
 
+        // Before every Ctrl+C the clipboard is primed with this unique string.
+        // If Ctrl+C does not change the clipboard (no selection, app ignores
+        // Ctrl+C, clipboard was locked), we see the sentinel and know nothing
+        // was copied. Without it, stale clipboard text could be mistaken for
+        // the selection and pasted back into the document.
+        string sentinel = "__PS_SENTINEL__" + Guid.NewGuid().ToString("N");
+        bool saved = false;
+
         try
         {
-            _clipboard.Save();
+            saved = _clipboard.Save();
+            if (!saved)
+            {
+                Logger.Log("clipboard could not be opened — toggling layout only");
+                _layoutSwitcher.Toggle();
+                return;
+            }
             Logger.Log("clipboard saved");
 
-            var selectedText = CopySelection();
+            var selectedText = CopySelection(sentinel);
             Logger.Log($"selection copy result: {Quote(selectedText)} (len={selectedText?.Length ?? 0})");
 
             // Notepad++, VS Code, and many editors fire "copy current line" when
@@ -61,7 +98,7 @@ internal sealed class CoreEngine
             {
                 if (looksLikeLineCopy)
                     Logger.Log("selection ends with newline — treating as line-copy, falling to word mode");
-                var charBefore = CopyCharBeforeCaret();
+                var charBefore = CopyCharBeforeCaret(sentinel);
                 Logger.Log($"char-before-caret: {Quote(charBefore)}");
 
                 if (IsWhitespaceOrEmpty(charBefore))
@@ -73,7 +110,16 @@ internal sealed class CoreEngine
                 }
                 else
                 {
-                    var word = ExtendSelectionAndCopyWord();
+                    // The probe above (Shift+Left) left the last character
+                    // selected, with the caret sitting at the start of the
+                    // word. Collapse that selection back to the original caret
+                    // first: otherwise, for a one-character word, the next
+                    // Ctrl+Shift+Left is measured from the word start and jumps
+                    // to the PREVIOUS word, selecting both words at once.
+                    SendRight();
+                    Thread.Sleep(20);
+
+                    var word = ExtendSelectionAndCopyWord(sentinel);
                     Logger.Log($"word copy result: {Quote(word)} (len={word?.Length ?? 0})");
                     if (!string.IsNullOrEmpty(word))
                     {
@@ -95,37 +141,57 @@ internal sealed class CoreEngine
         }
         finally
         {
-            _clipboard.Restore();
-            Logger.Log("clipboard restored");
+            if (saved)
+            {
+                _clipboard.Restore();
+                Logger.Log("clipboard restored");
+            }
         }
     }
 
-    private string? CopySelection()
+    private string? CopySelection(string sentinel)
     {
-        _clipboard.Clear();
+        if (!_clipboard.SetText(sentinel)) return null;
         SendCtrlC();
-        Thread.Sleep(150);
-        return _clipboard.GetText();
+        return WaitForClipboardChange(sentinel, 500);
     }
 
-    private string? CopyCharBeforeCaret()
+    private string? CopyCharBeforeCaret(string sentinel)
     {
-        _clipboard.Clear();
+        if (!_clipboard.SetText(sentinel)) return null;
         SendShiftLeft();
-        Thread.Sleep(60);
+        Thread.Sleep(30);
         SendCtrlC();
-        Thread.Sleep(120);
-        return _clipboard.GetText();
+        return WaitForClipboardChange(sentinel, 300);
     }
 
-    private string? ExtendSelectionAndCopyWord()
+    private string? ExtendSelectionAndCopyWord(string sentinel)
     {
-        _clipboard.Clear();
+        if (!_clipboard.SetText(sentinel)) return null;
         SendCtrlShiftLeft();
-        Thread.Sleep(60);
+        Thread.Sleep(30);
         SendCtrlC();
-        Thread.Sleep(120);
-        return _clipboard.GetText();
+        return WaitForClipboardChange(sentinel, 300);
+    }
+
+    /// <summary>
+    /// Polls the clipboard until it differs from the sentinel (i.e. Ctrl+C
+    /// copied something) or the timeout expires. Returns null when nothing
+    /// was copied. Replaces fixed sleeps, which were both slow and racy on
+    /// slower applications.
+    /// </summary>
+    private string? WaitForClipboardChange(string sentinel, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        do
+        {
+            var text = _clipboard.GetText();
+            if (text != null && text != sentinel)
+                return text;
+            Thread.Sleep(10);
+        }
+        while (sw.ElapsedMilliseconds < timeoutMs);
+        return null;
     }
 
     private void ConvertAndReplaceSelection(string text)

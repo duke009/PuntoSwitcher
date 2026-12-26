@@ -10,6 +10,7 @@ internal sealed class KeyboardHook : IDisposable
     private readonly WinApi.LowLevelKeyboardProc _proc;
     private bool _disposed;
     private bool _processing; // re-entrancy guard
+    private bool _capsHeld;   // true between Caps Lock key-down and key-up
 
     public event Action? CapsLockPressed;
 
@@ -47,10 +48,15 @@ internal sealed class KeyboardHook : IDisposable
             if (hookStruct.vkCode == WinApi.VK_CAPITAL)
             {
                 // Suppress Caps Lock entirely (only for real user presses)
-                if ((int)wParam == WinApi.WM_KEYDOWN || (int)wParam == WinApi.WM_SYSKEYDOWN)
+                int msg = (int)wParam;
+                if (msg == WinApi.WM_KEYDOWN || msg == WinApi.WM_SYSKEYDOWN)
                 {
-                    if (!_processing)
+                    // Trigger only on the initial key-down. Auto-repeat
+                    // key-downs (holding Caps Lock a bit too long) must not
+                    // start extra conversions.
+                    if (!_capsHeld && !_processing)
                     {
+                        _capsHeld = true;
                         _processing = true;
                         try
                         {
@@ -63,6 +69,10 @@ internal sealed class KeyboardHook : IDisposable
                             _processing = false;
                         }
                     }
+                }
+                else if (msg == WinApi.WM_KEYUP || msg == WinApi.WM_SYSKEYUP)
+                {
+                    _capsHeld = false;
                 }
                 return (IntPtr)1; // Suppress the real key
             }
